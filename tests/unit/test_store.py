@@ -125,7 +125,7 @@ async def test_set_many_gives_the_same_root_hash_as_single_changes(abc):
 async def test_set_many_returns_read_only_values(store):
     result = await store.set_many("main", {"k": {"l": [1, 2]}})
     assert result["k"] == freeze({"l": [1, 2]})
-    assert not isinstance(result["k"]["l"], list)
+    assert type(result["k"]["l"]) is FrozenList
     assert result["k"] is await store.get("main", "k")
 
 

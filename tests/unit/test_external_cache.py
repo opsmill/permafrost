@@ -6,7 +6,7 @@ import pytest
 from permafrost import Backend, CacheMissError, MemoryBackend, Store, codec, freeze, hash_of, registry
 from permafrost.types import walk
 
-from ..models import State
+from ..models import Settings, State
 from ..process import Process
 
 
@@ -325,3 +325,37 @@ async def test_fetch_many_returns_the_complete_trees(setup, collect):
     fetched = await store._fetch_many([a, b, a])
     assert list(fetched) == [a]
     assert fetched[a] == {"many": [1]}
+
+
+async def test_model_read_from_another_process_keeps_its_explicitly_set_fields():
+    backend = MemoryBackend()
+    with Process():
+        writer = Store(backend)
+        await writer.create_dimension("main")
+        await writer.set("main", "k", Settings(a=2))
+    with Process():
+        reader = Store(backend)
+        value = await reader.get("main", "k")
+    assert isinstance(value, Settings)
+    assert value.model_fields_set == {"a"}
+    assert value.model_dump(exclude_unset=True) == {"a": 2}
+
+
+async def test_model_entry_without_explicitly_set_fields_is_a_cache_miss(setup, collect):
+    backend, store = setup
+    calls = []
+
+    async def loader(d, k):
+        calls.append(k)
+        return Settings(a=3)
+
+    store.loader = loader
+    await store.set("main", "k", Settings(a=3))
+    _forget(store, collect)
+    h = hash_of(Settings(a=3))
+    # The encoding that earlier versions wrote: no bit mask of explicitly set fields.
+    payload = msgpack.unpackb(backend.nodes[h], raw=False)
+    backend.nodes[h] = msgpack.packb(payload[:3], use_bin_type=True)
+    value = await store.get("main", "k")
+    assert value == Settings(a=3) and value.model_fields_set == {"a"}
+    assert calls == ["k"]

@@ -7,9 +7,10 @@ the slots through the member descriptors and so bypasses ``__setattr__``.
 
 from __future__ import annotations
 
-from collections.abc import ItemsView, Iterable, Iterator, KeysView, Mapping, Sequence, ValuesView
-from collections.abc import Set as AbstractSet
-from typing import NoReturn, Self, final, overload
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from typing import NoReturn, Self, SupportsIndex, final, overload
+
+from pydantic_core import SchemaSerializer, core_schema
 
 from .errors import ReadOnlyError
 
@@ -47,65 +48,78 @@ class _Frozen:
 
 
 @final
-class FrozenDict[K, V](_Frozen, Mapping[K, V]):
-    """Read-only dictionary."""
+class FrozenDict[K, V](_Frozen, dict[K, V]):
+    """Read-only dictionary.
 
-    __slots__ = ("__weakref__", "_data", "_pf_hash")
+    It is a subclass of ``dict``, so that code which checks for a ``dict``,
+    such as Pydantic's serializer, accepts it. Every method and operator that
+    would change it raises ``ReadOnlyError``. Calling a ``dict`` method directly
+    on it, such as ``dict.__setitem__(node, key, value)``, bypasses this check
+    and must not be done.
+    """
 
-    _data: dict[K, V]
+    __slots__ = ("__weakref__", "_pf_hash")
+
     _pf_hash: bytes
 
     @classmethod
     def _new(cls, data: dict[K, V], h: bytes) -> FrozenDict[K, V]:
-        """Create a dictionary node holding ``data``, with content hash ``h``. Do not change ``data`` afterwards."""
-        obj = object.__new__(cls)
-        _set_dict_data(obj, data)
+        """Create a dictionary node holding the items of ``data``, with content hash ``h``."""
+        obj = dict.__new__(cls)
+        dict.update(obj, data)
         _set_dict_hash(obj, h)
         return obj
 
-    def __getitem__(self, key: K) -> V:
-        """Return the value stored under ``key``."""
-        return self._data[key]
+    def __init__(self, *args: object, **kwargs: object) -> NoReturn:
+        """Raise ``ReadOnlyError``: only Permafrost creates dictionary nodes."""
+        _read_only(self)
 
-    def __iter__(self) -> Iterator[K]:
-        """Iterate over the keys, in insertion order."""
-        return iter(self._data)
+    def __setitem__(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
 
-    def __len__(self) -> int:
-        """Return the number of keys."""
-        return len(self._data)
+    def __delitem__(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
 
-    def __contains__(self, key: object) -> bool:
-        """Return whether ``key`` is in the dictionary."""
-        return key in self._data
+    def __ior__(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
 
-    def keys(self) -> KeysView[K]:
-        """Return a view of the keys."""
-        return self._data.keys()
+    def clear(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
 
-    def values(self) -> ValuesView[V]:
-        """Return a view of the values."""
-        return self._data.values()
+    def pop(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
 
-    def items(self) -> ItemsView[K, V]:
-        """Return a view of the ``(key, value)`` pairs."""
-        return self._data.items()
+    def popitem(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
 
-    @overload
-    def get(self, key: object, /) -> V | None: ...
-    @overload
-    def get[D](self, key: object, default: D, /) -> V | D: ...
-    def get(self, key: object, default: object = None, /) -> object:
-        """Return the value stored under ``key``, or ``default`` when the key is absent."""
-        return self._data.get(key, default)
+    def setdefault(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
+
+    def update(self, *args: object, **kwargs: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
 
     def __eq__(self, other: object) -> bool:
         """Compare by content hash with another ``FrozenDict``, and by content with any other mapping."""
-        if isinstance(other, FrozenDict):
+        if type(other) is FrozenDict:
             return self._pf_hash == other._pf_hash
+        if isinstance(other, dict):
+            return dict.__eq__(self, other)
         if isinstance(other, Mapping):
-            return self._data == (other if isinstance(other, dict) else dict(other.items()))
+            return dict.__eq__(self, dict(other.items()))
         return NotImplemented
+
+    def __ne__(self, other: object) -> bool:
+        """Return the opposite of ``__eq__``."""
+        result = self.__eq__(other)
+        return result if result is NotImplemented else not result
 
     __hash__ = _Frozen.__hash__
 
@@ -115,7 +129,7 @@ class FrozenDict[K, V](_Frozen, Mapping[K, V]):
 
     def __repr__(self) -> str:
         """Return ``FrozenDict({...})``."""
-        return f"FrozenDict({self._data!r})"
+        return f"FrozenDict({dict.__repr__(self)})"
 
 
 class _FrozenSequence[T](_Frozen, Sequence[T]):
@@ -155,30 +169,106 @@ class _FrozenSequence[T](_Frozen, Sequence[T]):
 
 
 @final
-class FrozenList[T](_FrozenSequence[T]):
-    """Read-only list."""
+class FrozenList[T](_Frozen, list[T]):
+    """Read-only list.
 
-    __slots__ = ("__weakref__", "_data", "_pf_hash")
+    It is a subclass of ``list``, so that code which checks for a ``list``,
+    such as Pydantic's serializer, accepts it. Every method and operator that
+    would change it raises ``ReadOnlyError``. Calling a ``list`` method directly
+    on it, such as ``list.append(node, item)``, bypasses this check and must
+    not be done.
+    """
+
+    __slots__ = ("__weakref__", "_pf_hash")
 
     _pf_hash: bytes
 
     @classmethod
-    def _new(cls, items: tuple[T, ...], h: bytes) -> FrozenList[T]:
+    def _new(cls, items: Iterable[T], h: bytes) -> FrozenList[T]:
         """Create a list node holding ``items``, with content hash ``h``."""
-        obj = object.__new__(cls)
-        _set_list_data(obj, items)
+        obj = list.__new__(cls)
+        list.extend(obj, items)
         _set_list_hash(obj, h)
         return obj
 
+    def __init__(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``: only Permafrost creates list nodes."""
+        _read_only(self)
+
+    @overload
+    def __getitem__(self, index: SupportsIndex) -> T: ...
+    @overload
+    def __getitem__(self, index: slice) -> tuple[T, ...]: ...
+    def __getitem__(self, index: SupportsIndex | slice) -> T | tuple[T, ...]:  # ty: ignore[invalid-method-override]
+        """Return the item at ``index``, or a tuple of items for a slice."""
+        if isinstance(index, slice):
+            return tuple(list.__getitem__(self, index))
+        return list.__getitem__(self, index)
+
+    def __setitem__(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
+
+    def __delitem__(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
+
+    def __iadd__(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
+
+    def __imul__(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
+
+    def append(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
+
+    def extend(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
+
+    def insert(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
+
+    def remove(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
+
+    def pop(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
+
+    def clear(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
+
+    def sort(self, *args: object, **kwargs: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
+
+    def reverse(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
+
     def __eq__(self, other: object) -> bool:
         """Compare by content hash with another ``FrozenList``, and item by item with a ``list``."""
-        if isinstance(other, FrozenList):
+        if type(other) is FrozenList:
             return self._pf_hash == other._pf_hash
-        if isinstance(other, list):
-            return len(self._data) == len(other) and all(a == b for a, b in zip(self._data, other))
-        return NotImplemented
+        return list.__eq__(self, other)
+
+    def __ne__(self, other: object) -> bool:
+        """Return the opposite of ``__eq__``."""
+        result = self.__eq__(other)
+        return result if result is NotImplemented else not result
 
     __hash__ = _Frozen.__hash__
+
+    def __repr__(self) -> str:
+        """Return ``FrozenList([...])``."""
+        return f"FrozenList({list.__repr__(self)})"
 
 
 @final
@@ -212,55 +302,109 @@ class FrozenTuple[T](_FrozenSequence[T]):
 
 
 @final
-class FrozenSet[T](_Frozen, AbstractSet[T]):
-    """Read-only set."""
+class FrozenSet[T](_Frozen, set[T]):
+    """Read-only set.
 
-    __slots__ = ("__weakref__", "_data", "_pf_hash")
+    It is a subclass of ``set``, so that code which checks for a ``set``, such
+    as Pydantic's serializer, accepts it. Every method and operator that would
+    change it raises ``ReadOnlyError``. Calling a ``set`` method directly on it,
+    such as ``set.add(node, item)``, bypasses this check and must not be done.
+    """
 
-    _data: frozenset[T]
+    # ``set`` already provides the slot for weak references.
+    __slots__ = ("_pf_hash", "_pf_set_hash")
+
     _pf_hash: bytes
+    _pf_set_hash: int
 
     @classmethod
-    def _new(cls, items: frozenset[T], h: bytes) -> FrozenSet[T]:
+    def _new(cls, items: Iterable[T], h: bytes) -> FrozenSet[T]:
         """Create a set node holding ``items``, with content hash ``h``."""
-        obj = object.__new__(cls)
-        _set_set_data(obj, items)
+        obj = set.__new__(cls)
+        set.update(obj, items)
         _set_set_hash(obj, h)
         return obj
 
-    @classmethod
-    def _from_iterable[S](cls, it: Iterable[S]) -> frozenset[S]:
-        """Return a built-in ``frozenset``: the set operators of ``AbstractSet`` build their result with it."""
-        return frozenset(it)
+    def __init__(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``: only Permafrost creates set nodes."""
+        _read_only(self)
 
-    def __iter__(self) -> Iterator[T]:
-        """Iterate over the items, in no defined order."""
-        return iter(self._data)
+    def __ior__(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
 
-    def __len__(self) -> int:
-        """Return the number of items."""
-        return len(self._data)
+    def __iand__(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
 
-    def __contains__(self, item: object) -> bool:
-        """Return whether ``item`` is in the set."""
-        return item in self._data
+    def __isub__(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
+
+    def __ixor__(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
+
+    def add(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
+
+    def discard(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
+
+    def remove(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
+
+    def pop(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
+
+    def clear(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
+
+    def update(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
+
+    def intersection_update(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
+
+    def difference_update(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
+
+    def symmetric_difference_update(self, *args: object) -> NoReturn:
+        """Raise ``ReadOnlyError``."""
+        _read_only(self)
 
     def __eq__(self, other: object) -> bool:
         """Compare by content hash with another ``FrozenSet``, and by content with a ``set`` or ``frozenset``."""
-        if isinstance(other, FrozenSet):
+        if type(other) is FrozenSet:
             return self._pf_hash == other._pf_hash
-        if isinstance(other, (set, frozenset)):
-            return self._data == other
-        return NotImplemented
+        return set.__eq__(self, other)
+
+    def __ne__(self, other: object) -> bool:
+        """Return the opposite of ``__eq__``."""
+        result = self.__eq__(other)
+        return result if result is NotImplemented else not result
 
     def __hash__(self) -> int:
-        """Return the hash of the items as a built-in frozenset."""
-        # Same hash as the built-in frozenset.
-        return hash(self._data)
+        """Return the hash of the items as a built-in frozenset, computed once."""
+        # Same hash as the built-in frozenset, so that a FrozenSet key matches a frozenset key.
+        try:
+            return self._pf_set_hash
+        except AttributeError:
+            value = hash(frozenset(self))
+            _set_set_set_hash(self, value)
+            return value
 
     def __repr__(self) -> str:
         """Return ``FrozenSet({...})``."""
-        return f"FrozenSet({set(self._data)!r})"
+        return f"FrozenSet({set(self)!r})"
 
 
 class FrozenModel:
@@ -338,14 +482,12 @@ class KMCollision(_Frozen):
         return f"KMCollision({self._pf_hash.hex()})"
 
 
-_set_dict_data = FrozenDict.__dict__["_data"].__set__
 _set_dict_hash = FrozenDict.__dict__["_pf_hash"].__set__
-_set_list_data = FrozenList.__dict__["_data"].__set__
 _set_list_hash = FrozenList.__dict__["_pf_hash"].__set__
 _set_tuple_data = FrozenTuple.__dict__["_data"].__set__
 _set_tuple_hash = FrozenTuple.__dict__["_pf_hash"].__set__
-_set_set_data = FrozenSet.__dict__["_data"].__set__
 _set_set_hash = FrozenSet.__dict__["_pf_hash"].__set__
+_set_set_set_hash = FrozenSet.__dict__["_pf_set_hash"].__set__
 _set_branch_bitmap = KMBranch.__dict__["bitmap"].__set__
 _set_branch_children = KMBranch.__dict__["children"].__set__
 _set_branch_hash = KMBranch.__dict__["_pf_hash"].__set__
@@ -357,4 +499,26 @@ set_model_hash = FrozenModel.__dict__["_pf_hash"].__set__
 type KMChild = tuple[str, bytes] | KMBranch | KMCollision
 
 COLLECTION_TYPES = (FrozenDict, FrozenList, FrozenTuple, FrozenSet)
+
+
+def _tuple_items(node: FrozenTuple[object]) -> tuple[object, ...]:
+    """Return the built-in tuple that a tuple node holds, without copying it: Pydantic serializes its items."""
+    return node._data
+
+
+# FrozenTuple cannot subclass ``tuple``: Python does not allow weak references to
+# instances of a tuple subclass, and the registry holds every node by weak
+# reference. Pydantic serializes an object of a type it does not know with the
+# serializer in its ``__pydantic_serializer__`` attribute, so a FrozenTuple in a
+# field declared ``object``, ``Any`` or a union serializes as a tuple. A field
+# declared ``tuple`` still gives the same result, after a serializer warning.
+FrozenTuple.__pydantic_serializer__ = SchemaSerializer(  # ty: ignore[unresolved-attribute]
+    core_schema.any_schema(
+        serialization=core_schema.plain_serializer_function_ser_schema(
+            _tuple_items,
+            return_schema=core_schema.tuple_schema([core_schema.any_schema()], variadic_item_index=0),
+        )
+    )
+)
+
 KEYMAP_TYPES = (KMBranch, KMCollision)

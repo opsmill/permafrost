@@ -11,7 +11,7 @@ so pytest runs the same code.
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import date
-from typing import assert_type
+from typing import NoReturn, assert_type
 
 import pytest
 
@@ -21,6 +21,7 @@ from permafrost import (
     FrozenList,
     FrozenSet,
     FrozenTuple,
+    ReadOnlyError,
     Snapshot,
     Step,
     Store,
@@ -293,3 +294,20 @@ async def test_store_of_dictionaries() -> None:
     value = await store.get("main", "k")
     assert_type(value, Mapping[str, int])
     assert value["a"] == 1
+
+
+def test_changing_a_read_only_collection_is_typed_as_never_returning():
+    lst = freeze([1, 2])
+    d = freeze({"a": 1})
+    s = freeze({1})
+    assert_type(lst, FrozenList[int])
+    with pytest.raises(ReadOnlyError):
+        assert_type(lst.append(3), NoReturn)
+    with pytest.raises(ReadOnlyError):
+        assert_type(d.update({"b": 2}), NoReturn)
+    with pytest.raises(ReadOnlyError):
+        assert_type(s.add(2), NoReturn)
+    # The read-only list, dictionary and set are typed as the built-in types they subclass.
+    assert_type(list(lst), list[int])
+    built_in: list[int] = lst
+    assert built_in == [1, 2]

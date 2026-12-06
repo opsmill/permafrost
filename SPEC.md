@@ -87,6 +87,7 @@ Values and key maps are both trees of read-only nodes, stored once in the regist
 - Permafrost serializes each node with msgpack, in a deterministic form: dictionary entries and set items are sorted, and each child is written as its hash.
 - The hash of a node is the BLAKE2b hash of these bytes, with a 16-byte digest, from the Python standard library.
 - The same bytes are what Permafrost stores in the external cache, so a node is serialized once for both purposes.
+- The content of a Pydantic model node includes the set of fields that were set explicitly (`model_fields_set`), written as a bit mask of field positions. Two Pydantic models with equal field values and different explicitly set fields therefore have different hashes and are separate nodes, and a model read back from the external cache keeps its explicitly set fields. Pydantic dataclasses do not record explicitly set fields, so their encoding has no such mask. An update that changes a field of a Pydantic model adds that field to the set.
 
 ### References between nodes
 
@@ -108,6 +109,7 @@ Values and key maps are both trees of read-only nodes, stored once in the regist
 
 - Python cannot create a weak reference to its built-in `dict`, `list`, `tuple`, `set`, `str` or `int` objects, or to classes with `__slots__` that do not include `__weakref__`. Measured on 2026-10-19.
 - Permafrost therefore stores dictionaries, lists, tuples and sets as its own read-only classes, which support weak references, and returns those classes to users.
+- The read-only dictionary, list and set classes are subclasses of `dict`, `list` and `set` with a `__weakref__` slot, so that code that checks for a built-in type, such as Pydantic's serializer, accepts them. The read-only tuple class is not a subclass of `tuple`: Python does not allow `__slots__` or weak references on a subclass of `tuple`. Measured on 2026-12-05 with Python 3.12.13.
 - Scalars are stored inside their parent node and are not registry entries.
 - Pydantic dataclasses do not accept the `weakref_slot` option of standard dataclasses. Users get weak reference support by inheriting from a Permafrost base class that declares a `__weakref__` slot. A Pydantic dataclass that inherits from this base class still validates normally when the application calls it.
 - Pydantic models (`BaseModel`) support weak references without a base class.
@@ -151,6 +153,7 @@ The library stores values made of any combination of:
 - Inside the library, Permafrost creates instances without calling the class, by creating the object and setting each field directly. This skips validation and any `__post_init__` method.
 - Permafrost also supports Pydantic models (`BaseModel`) with `frozen=True`, for types that cannot be written as dataclasses. Each instance uses several times more memory (see [Measured memory and creation time](#measured-memory-and-creation-time)).
 - Permafrost validates data at most once, at the edge. In many cases the calling application has already validated the data, so validation at the edge is optional.
+- A frozen model, a frozen Pydantic dataclass and a frozen value serialize with Pydantic (`model_dump()`, `model_dump_json()`, `TypeAdapter`) with the same result as before `freeze()`: equal Python values and equal parsed JSON, with no serializer warning. Fields declared `tuple`, `frozenset` or `AbstractSet` give the same result with a warning, because Pydantic serializes them with its `tuple` or `frozenset` serializer, which accepts only those types and their subclasses.
 - Inside the library, Permafrost creates, copies and updates nodes without validating them again.
 - Creating and copying nodes inside the library is as fast as possible, and each node uses as little memory as possible.
 
@@ -159,6 +162,7 @@ A measurement of the cost of Pydantic models compared with other Python classes 
 ### 5. Prevent accidental changes to stored data
 
 - Every value that Permafrost returns is read-only. Assigning an attribute, setting a dictionary key or appending to a list raises an error.
+- This holds for every method and operator of the returned values. Because the read-only dictionary, list and set classes subclass the built-in types, code that calls a method of the built-in type directly on them, such as `list.append(value, item)`, bypasses this check. Permafrost does not protect against such calls.
 - The only way to change stored data is through the Permafrost update operations. Each update returns a new version of the value and leaves the previous version unchanged.
 - Update operations include at least:
   - set or replace the value at a path inside a value

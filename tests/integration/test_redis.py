@@ -1,11 +1,15 @@
 """Existing cache contracts exercised through the real Redis protocol."""
 
+import json
+import warnings
+
 import pytest
 from redis.asyncio import Redis
 
 from permafrost import Backend, CacheMissError, DimensionNotFoundError, KeyNotFoundError, Store, hash_of, registry
 from permafrost.backends.redis import RedisBackend
 
+from ..models import Attr, SchemaNode
 from ..process import Process
 
 pytestmark = pytest.mark.redis
@@ -342,3 +346,31 @@ async def test_snapshot_of_values_that_redis_lost(
         assert snap.root_hash == root
     # The loaded nodes were written to Redis again.
     assert await redis_backend.client.exists(f"{redis_backend.prefix}node:{lost.hex()}") == 1
+
+
+async def test_model_from_redis_keeps_its_fields_set_and_serializes_like_the_original(
+    redis_backend: RedisBackend[Redis], redis_peer: RedisBackend[Redis]
+) -> None:
+    original = SchemaNode(
+        name="Device",
+        attributes=[Attr(name="hostname"), Attr(name="role", label="Role")],
+        counts={"interfaces": 4},
+        tags={1, 2},
+        nested={"group": [Attr(name="n")]},
+    )
+    with Process():
+        writer = Store[SchemaNode](redis_backend)
+        await writer.create_dimension("main")
+        await writer.set("main", "device", original)
+    with Process():
+        assert registry.lookup(hash_of(original), object) is None
+        reader = Store[SchemaNode](redis_peer)
+        value = await reader.get("main", "device")
+    assert value.model_fields_set == {"name", "attributes", "counts", "tags", "nested"}
+    assert value.model_dump(exclude_unset=True) == original.model_dump(exclude_unset=True)
+    assert "kind" not in value.model_dump(exclude_unset=True)
+    assert isinstance(value.attributes, list) and isinstance(value.counts, dict) and isinstance(value.tags, set)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert json.loads(value.model_dump_json()) == json.loads(original.model_dump_json())
+        assert value.model_dump() == original.model_dump()

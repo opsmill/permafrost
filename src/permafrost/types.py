@@ -204,8 +204,11 @@ def _scalar(item: object) -> object:
     return _enum_member(item) if type(item) is EnumValue else item
 
 
-def _build_model(info: _ModelInfo, values: tuple[object, ...], h: bytes) -> object:
-    """Create a model instance with these field values and hash ``h``, without its constructor or validation."""
+def _build_model(info: _ModelInfo, values: tuple[object, ...], h: bytes, fields_set: int | None = None) -> object:
+    """Create a model instance with these field values and hash ``h``, without its constructor or validation.
+
+    For a Pydantic model, ``fields_set`` is the bit mask of its explicitly set fields.
+    """
     cls = info.cls
     obj = object.__new__(cls)
     if info.tag == codec.TAG_DATACLASS:
@@ -213,7 +216,7 @@ def _build_model(info: _ModelInfo, values: tuple[object, ...], h: bytes) -> obje
             object.__setattr__(obj, name, value)
     else:
         object.__setattr__(obj, "__dict__", dict(zip(info.fields, values)))
-        object.__setattr__(obj, "__pydantic_fields_set__", set(info.fields))
+        object.__setattr__(obj, "__pydantic_fields_set__", _shared_fields_set(info, _all_fields(info, fields_set)))
         object.__setattr__(obj, "__pydantic_extra__", None)
         object.__setattr__(obj, "__pydantic_private__", None)
     _attach_model_hash(info, obj, h)
@@ -233,23 +236,71 @@ def model_values(info: _ModelInfo, obj: object) -> tuple[object, ...]:
     return tuple(getattr(obj, name) for name in info.fields)
 
 
+# The ``__pydantic_fields_set__`` set shared by the Pydantic model nodes of one
+# class with the same explicitly set fields. Pydantic changes this set in place
+# only on attribute assignment, which frozen models refuse, and ``model_copy()``
+# copies it before it adds fields, so sharing it is safe.
+_fields_sets: dict[tuple[type[object], int], set[str]] = {}
+
+
+def _all_fields(info: _ModelInfo, fields_set: int | None) -> int:
+    """Return ``fields_set``, or the bit mask of all fields of the model when it is ``None``."""
+    return (1 << len(info.fields)) - 1 if fields_set is None else fields_set
+
+
+def model_fields_mask(info: _ModelInfo, obj: object) -> int | None:
+    """Return the bit mask of the explicitly set fields of a Pydantic model, or ``None`` for a dataclass.
+
+    Bit ``i`` is set when field ``i`` of ``info.fields`` is in ``model_fields_set``.
+    """
+    if info.tag != codec.TAG_PYDANTIC_MODEL or not isinstance(obj, BaseModel):
+        return None
+    names = obj.model_fields_set
+    return sum(1 << i for i, name in enumerate(info.fields) if name in names)
+
+
+def _shared_fields_set(info: _ModelInfo, fields_set: int) -> set[str]:
+    """Return the shared set of the field names whose bits are set in ``fields_set``."""
+    key = (info.cls, fields_set)
+    names = _fields_sets.get(key)
+    if names is None:
+        names = {name for i, name in enumerate(info.fields) if fields_set >> i & 1}
+        _fields_sets[key] = names
+    return names
+
+
 def model_info_of(obj: object) -> _ModelInfo | None:
     """Return the model information of the class of ``obj``, or ``None`` when it is not a model."""
     return _model_info(type(obj))
 
 
-def make_model(info: _ModelInfo, values: tuple[object, ...], original: object = None) -> object:
-    """Return the model node with these frozen field values."""
-    data = codec.encode_model(info.tag, info.path, values, node_hash)
+def make_model(
+    info: _ModelInfo, values: tuple[object, ...], original: object = None, fields_set: int | None = None
+) -> object:
+    """Return the model node with these frozen field values.
+
+    For a Pydantic model, ``fields_set`` is the bit mask of its explicitly set
+    fields: the mask of ``original`` when it is given, and all fields otherwise.
+    """
+    if info.tag == codec.TAG_PYDANTIC_MODEL:
+        if fields_set is None:
+            fields_set = model_fields_mask(info, original) if original is not None else _all_fields(info, None)
+    else:
+        fields_set = None
+    data = codec.encode_model(info.tag, info.path, values, node_hash, fields_set)
     h = codec.digest(data)
     node = registry.lookup(h, info.cls)
     if node is not None:
         return node
-    if original is not None and all(a is b for a, b in zip(values, model_values(info, original))):
+    if (
+        original is not None
+        and all(a is b for a, b in zip(values, model_values(info, original)))
+        and (fields_set is None or fields_set == model_fields_mask(info, original))
+    ):
         _attach_model_hash(info, original, h)
         node = original
     else:
-        node = _build_model(info, values, h)
+        node = _build_model(info, values, h, fields_set)
     return registry.add(h, node)
 
 
@@ -465,9 +516,9 @@ def equal(a: object, b: object) -> bool:
 def children(node: object) -> list[object]:
     """Return the child nodes of a node. Scalars are not returned."""
     if isinstance(node, FrozenDict):
-        return [x for kv in node._data.items() for x in kv if not is_scalar_type(type(x))]
+        return [x for kv in dict.items(node) for x in kv if not is_scalar_type(type(x))]
     if isinstance(node, (FrozenList, FrozenTuple, FrozenSet)):
-        return [x for x in node._data if not is_scalar_type(type(x))]
+        return [x for x in node if not is_scalar_type(type(x))]
     if isinstance(node, KMBranch):
         return [c for c in node.children if not isinstance(c, tuple)]
     t = type(node)
@@ -488,13 +539,13 @@ def encode_node(node: object) -> bytes:
     if is_scalar(node):
         return codec.encode_scalar_root(node)
     if isinstance(node, FrozenDict):
-        return codec.encode_mapping(codec.TAG_DICT, node._data.items(), node_hash)
+        return codec.encode_mapping(codec.TAG_DICT, dict.items(node), node_hash)
     if isinstance(node, FrozenList):
-        return codec.encode_sequence(codec.TAG_LIST, node._data, node_hash)
+        return codec.encode_sequence(codec.TAG_LIST, node, node_hash)
     if isinstance(node, FrozenTuple):
         return codec.encode_sequence(codec.TAG_TUPLE, node._data, node_hash)
     if isinstance(node, FrozenSet):
-        return codec.encode_set(node._data, node_hash)
+        return codec.encode_set(node, node_hash)
     if isinstance(node, KMBranch):
         return codec.encode_km_branch(node.bitmap, node.children, node_hash)
     if isinstance(node, KMCollision):
@@ -505,7 +556,9 @@ def encode_node(node: object) -> bytes:
         return codec.encode_handler(handler.name, _handler_inner(handler, node), node_hash)
     info = _model_info(t)
     if info is not None:
-        return codec.encode_model(info.tag, info.path, model_values(info, node), node_hash)
+        return codec.encode_model(
+            info.tag, info.path, model_values(info, node), node_hash, model_fields_mask(info, node)
+        )
     raise TypeError(f"{t.__qualname__} object is not a Permafrost node")
 
 
@@ -532,9 +585,12 @@ def estimate_size(root: object) -> int:
     total = 0
     for node in walk(root):
         total += sys.getsizeof(node)
+        # The size of a dictionary, list or set node includes its item storage.
         if isinstance(node, FrozenDict):
-            total += sys.getsizeof(node._data) + _scalars_size(x for kv in node._data.items() for x in kv)
-        elif isinstance(node, (FrozenList, FrozenTuple, FrozenSet)):
+            total += _scalars_size(x for kv in dict.items(node) for x in kv)
+        elif isinstance(node, (FrozenList, FrozenSet)):
+            total += _scalars_size(node)
+        elif isinstance(node, FrozenTuple):
             total += sys.getsizeof(node._data) + _scalars_size(node._data)
         elif isinstance(node, BaseModel):
             total += sys.getsizeof(node.__dict__)
@@ -631,7 +687,10 @@ def build(h: bytes, payload: Sequence[object], resolve: Callable[[bytes], object
         info = _model_info(_class_for_path(_as_str(_field(payload, 1))))
         if info is None:
             raise _malformed("the class of a model is not a dataclass or a Pydantic model")
-        node = _build_model(info, tuple(map(r, _as_list(_field(payload, 2)))), h)
+        fields_set = _as_int(_field(payload, 3)) if tag == codec.TAG_PYDANTIC_MODEL else None
+        if tag != info.tag:
+            raise _malformed(f"{info.cls.__qualname__} is not stored with this tag")
+        node = _build_model(info, tuple(map(r, _as_list(_field(payload, 2)))), h, fields_set)
     elif tag == codec.TAG_HANDLER:
         handler = _handlers_by_name[_as_str(_field(payload, 1))]
         node = _decode_handled(handler, r(_field(payload, 2)), h)

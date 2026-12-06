@@ -29,6 +29,8 @@ check formatting with `uv run ruff format --check`.
 
 `freeze()` returns the read-only form of a value. Dictionaries, lists, tuples and sets become `FrozenDict`, `FrozenList`, `FrozenTuple` and `FrozenSet`. They support the same read operations as the built-in types and compare equal to built-in values with the same content. Every operation that would change them raises an error.
 
+`FrozenDict`, `FrozenList` and `FrozenSet` are subclasses of `dict`, `list` and `set`, so `isinstance(value, list)` is true for a `FrozenList`, and code that expects a built-in type, such as Pydantic's serializer or `json.dumps()`, accepts them. Their methods that would change them, such as `append()` and `update()`, raise `ReadOnlyError`. Calling a method of the built-in type directly on them, such as `list.append(frozen, 1)`, bypasses this check and changes data that other values share: do not do it. `FrozenTuple` is not a subclass of `tuple`, because Python does not allow weak references to a subclass of `tuple`.
+
 ```python
 from permafrost import FrozenDict, freeze
 
@@ -99,9 +101,51 @@ assert frozen == eth0
 
 Permafrost creates and updates model instances without calling the class, so Pydantic validation and `__post_init__` do not run inside the library. Validate data before you pass it to Permafrost, if it is not validated already.
 
-Permafrost freezes the fields of a model too. A field declared as `list[str]` holds a `FrozenList` after `freeze()`, and type checkers do not report this difference. Declare such fields as `tuple[str, ...]` when you can.
+A frozen Pydantic model keeps the set of fields that were set explicitly (`model_fields_set`), so `model_dump(exclude_unset=True)` gives the same result as before `freeze()`, also after the model is read back from the external cache. This set is part of the model's content: `freeze(Settings(a=1))` and `freeze(Settings(a=1, b=[]))` are separate nodes with different hashes, even when `[]` is the default value of `b`. `set_in()` and `merge()` add the fields they change to the set.
+
+Permafrost freezes the fields of a model too. A field declared as `list[str]` holds a `FrozenList` after `freeze()`. A type checker accepts a call to `append()` on it, but types the call as never returning, because it raises an error. Declare such fields as `Sequence[str]` when you can, so that the type checker reports a call to `append()`.
 
 To rebuild a model from the external cache, Permafrost imports its class by `module:qualname`. Register classes that cannot be imported that way, such as classes defined inside a function, with `register_class(cls, "a-name")` before you store any instance.
+
+### Serializing with Pydantic
+
+A frozen model, a frozen Pydantic dataclass and a frozen value serialize with Pydantic as they did before `freeze()`. `model_dump()`, `model_dump_json()` and the `dump_python()` and `dump_json()` methods of a `TypeAdapter` return the same Python values and the same parsed JSON, with built-in collections and nested models converted to dictionaries. The options `by_alias`, `exclude_none`, `exclude_defaults`, `exclude_unset`, `include` and `exclude`, and computed fields, also give the same result.
+
+```python
+import json
+
+from pydantic import BaseModel, ConfigDict
+
+from permafrost import freeze
+
+
+class Attribute(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    label: str | None = None
+
+
+class NodeSchema(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    attributes: list[Attribute] = []
+
+
+schema = NodeSchema(name="Device", attributes=[Attribute(name="hostname")])
+frozen_schema = freeze(schema)
+
+assert json.loads(frozen_schema.model_dump_json()) == json.loads(schema.model_dump_json())
+assert frozen_schema.model_dump() == {"name": "Device", "attributes": [{"name": "hostname", "label": None}]}
+assert frozen_schema.model_dump_json(exclude_none=True) == '{"name":"Device","attributes":[{"name":"hostname"}]}'
+```
+
+Limits:
+
+- Fields declared `tuple`, `frozenset` or `AbstractSet` serialize with the same result, but Pydantic emits a `PydanticSerializationUnexpectedValue` warning, because `FrozenTuple` is not a `tuple` and `FrozenSet` is a `set`, not a `frozenset`. Declare such fields as `Sequence` and `set` to avoid the warning.
+- Equal dictionaries share one node, which keeps the key order of the first dictionary that Permafrost froze. A frozen dictionary can therefore serialize its keys in another order than the original, and a frozen set its items. The parsed JSON is equal.
+- Functions declared with `@field_serializer` or `@model_serializer` receive the read-only collections, not built-in ones. A function that only reads its input works unchanged.
 
 ### Enum members
 
@@ -453,7 +497,7 @@ Permafrost declares an exact type for every public function and class, so a type
 - `Store[V]` stores and returns values of type `V`, and its loader must return a `V`.
 - Where the type cannot be known, Permafrost declares `object`, so that the type checker asks you to check the type with `isinstance()` before you use the value. This is the case for the `old` and `new` content of a `DiffEntry`, and for objects of a registered type.
 
-The types are exact when you declare values with models, scalars, or the read-only abstract types `Mapping`, `Sequence` and `AbstractSet` (`collections.abc.Set`). A value declared as `list`, `dict` or `set` inside another value holds the read-only class at run time: `freeze()` on a `dict[str, list[int]]` returns a `FrozenDict[str, list[int]]` whose values are `FrozenList` objects, which have no `append()`. This is the same rule as for model fields declared as `list`.
+The types are exact when you declare values with models, scalars, or the read-only abstract types `Mapping`, `Sequence` and `AbstractSet` (`collections.abc.Set`). A value declared as `list`, `dict` or `set` inside another value holds the read-only class at run time: `freeze()` on a `dict[str, list[int]]` returns a `FrozenDict[str, list[int]]` whose values are `FrozenList` objects, whose `append()` raises an error. This is the same rule as for model fields declared as `list`.
 
 A dictionary whose values have different types gives a union, or `object`, for each value. Check the type of a value with `isinstance()` before you read it, or define a model for the data, whose fields have exact types.
 
