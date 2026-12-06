@@ -183,9 +183,18 @@ def encode_set(items: Iterable[object], hash_of_node: HashOfNode) -> bytes:
     return _pack([TAG_SET, encoded])
 
 
-def encode_model(tag: int, path: str, values: Iterable[object], hash_of_node: HashOfNode) -> bytes:
-    """Encode a dataclass or Pydantic model node: its class path and its field values in field order."""
-    return _pack([tag, path, [encode_item(v, hash_of_node) for v in values]])
+def encode_model(
+    tag: int, path: str, values: Iterable[object], hash_of_node: HashOfNode, fields_set: int | None = None
+) -> bytes:
+    """Encode a dataclass or Pydantic model node: its class path and its field values in field order.
+
+    For a Pydantic model, ``fields_set`` is the bit mask of the fields that were
+    set explicitly (bit ``i`` for field ``i``), written after the field values.
+    """
+    out: list[Packable] = [tag, path, [encode_item(v, hash_of_node) for v in values]]
+    if fields_set is not None:
+        out.append(fields_set)
+    return _pack(out)
 
 
 def encode_handler(name: str, inner: object, hash_of_node: HashOfNode) -> bytes:

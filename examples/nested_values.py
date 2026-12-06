@@ -53,12 +53,12 @@ def read_only_values() -> None:
     print("vlans:", list(vlans))
     print("tags:", sorted(map(str, tags)))
 
-    # Every operation that would change a node raises an error. A type checker
-    # reports these lines too, because the read-only classes have no such methods.
+    # Every operation that would change a node raises an error. These methods
+    # are typed as never returning.
     for description, change in (
-        ("set a key of the dict", lambda: location.__setitem__("site", "lyon")),  # ty: ignore[unresolved-attribute]
-        ("append to the list", lambda: vlans.append(30)),  # ty: ignore[unresolved-attribute]
-        ("add to the set", lambda: tags.add("access")),  # ty: ignore[unresolved-attribute]
+        ("set a key of the dict", lambda: location.__setitem__("site", "lyon")),
+        ("append to the list", lambda: vlans.append(30)),
+        ("add to the set", lambda: tags.add("access")),
     ):
         try:
             change()

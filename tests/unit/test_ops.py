@@ -4,7 +4,7 @@ import pytest
 
 from permafrost import FrozenList, PathError, delete_in, freeze, hash_of, merge, set_in
 
-from ..models import Device, Interface, Site
+from ..models import Device, Interface, Settings, Site
 
 # Paths inside a value
 
@@ -149,3 +149,19 @@ def test_set_a_value_to_its_current_content():
     assert hash_of(set_in(before, ("a",), 1)) == hash_of(before)
     assert set_in(before, ("b",), [1]) is before
     assert merge(before, {"b": [1]}) is before
+
+
+def test_set_in_adds_the_field_to_the_explicitly_set_fields():
+    before = freeze(Settings(a=2))
+    after = set_in(before, ("b",), [1])
+    assert after.model_fields_set == {"a", "b"}
+    assert before.model_fields_set == {"a"}
+    assert after.model_dump(exclude_unset=True) == {"a": 2, "b": [1]}
+
+
+def test_merge_adds_the_fields_of_a_mapping_or_the_fields_set_of_a_model():
+    base = freeze(Settings(a=2))
+    assert merge(base, {"c": "x"}).model_fields_set == {"a", "c"}
+    merged = merge(base, Settings(a=5, b=[3]))
+    assert merged.model_fields_set == {"a", "b"}
+    assert merged.model_dump(exclude_unset=True) == {"a": 5, "b": [3]}

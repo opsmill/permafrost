@@ -18,11 +18,12 @@ from permafrost import (
     register_class,
     register_type,
     registry,
+    set_in,
 )
 from permafrost.types import build, children, encode_node
 
 from .. import models
-from ..models import Device, Interface, Item, Level, Perm, Site, State
+from ..models import Device, Interface, Item, Level, Perm, Settings, Site, State
 
 
 def test_store_a_nested_value():
@@ -243,3 +244,49 @@ def test_enum_class_with_a_registered_type_handler():
     assert member is Flavor.SWEET
     assert children(frozen) == [member]
     assert hash_of(member) == codec.digest(codec.encode_handler("tests.Flavor", "sweet", lambda n: b""))
+
+
+def test_frozen_model_keeps_its_explicitly_set_fields():
+    frozen = freeze(Settings(a=2))
+    assert frozen.model_fields_set == {"a"}
+    assert frozen.model_dump(exclude_unset=True) == {"a": 2}
+
+
+def test_equal_values_with_different_explicitly_set_fields_are_different_nodes():
+    first, second = freeze(Settings(a=1)), freeze(Settings(a=1, b=[]))
+    assert first == second
+    assert hash_of(first) != hash_of(second) and first is not second
+    assert first.model_dump(exclude_unset=True) == {"a": 1}
+    assert second.model_dump(exclude_unset=True) == {"a": 1, "b": []}
+
+
+def test_same_values_and_same_explicitly_set_fields_are_one_node():
+    first = freeze(Settings(a=1))
+    assert freeze(Settings(a=1)) is first
+
+
+def test_rebuilt_models_with_the_same_fields_set_share_one_set():
+    # Rebuilding from an encoding, as for the external cache, gives the stored fields set.
+    x = freeze(Settings(a=1))
+    y = freeze(Settings(a=2))
+    rebuilt_x = build(b"x" * 16, codec.unpack(encode_node(x)), lambda h: None)
+    rebuilt_y = build(b"y" * 16, codec.unpack(encode_node(y)), lambda h: None)
+    assert isinstance(rebuilt_x, Settings) and isinstance(rebuilt_y, Settings)
+    assert rebuilt_x.model_fields_set == {"a"}
+    assert rebuilt_x.model_fields_set is rebuilt_y.model_fields_set
+
+
+def test_model_encoding_without_fields_set_is_malformed():
+    payload = codec.unpack(encode_node(freeze(Settings(a=1))))
+    assert isinstance(payload, list)
+    with pytest.raises(ValueError, match="missing field 3"):
+        build(b"z" * 16, payload[:3], lambda h: None)
+
+
+def test_model_copy_does_not_change_shared_fields_sets():
+    x = set_in(freeze(Settings(a=1)), ("b",), [1])
+    y = set_in(freeze(Settings(a=2)), ("b",), [2])
+    assert x.model_fields_set is y.model_fields_set
+    copied = x.model_copy(update={"c": "x"})
+    assert "c" in copied.model_fields_set
+    assert x.model_fields_set == {"a", "b"} and y.model_fields_set == {"a", "b"}

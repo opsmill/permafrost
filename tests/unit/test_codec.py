@@ -121,3 +121,11 @@ def test_decoding_returns_equal_content(collect):
 def test_enum_member_as_the_whole_value_is_rebuilt():
     payload = codec.unpack(encode_node(State.PRESENT))
     assert build(hash_of(State.PRESENT), payload, lambda h: None) is State.PRESENT
+
+
+def test_hashes_of_dataclasses_and_collections_did_not_change():
+    # Computed with the code before Pydantic models recorded their explicitly set fields,
+    # and before the read-only dictionary, list and set became subclasses of the built-in types.
+    device = Device(name="r1", interfaces=(Interface(name="e0", vlans=(1, 2)),))
+    assert hash_of(device).hex() == "d8fa53cbd97fafe211de8f13f99e367d"
+    assert hash_of({"a": [1, 2], "s": {1}}).hex() == "c0794d98c346e9116a3c464bc4492191"

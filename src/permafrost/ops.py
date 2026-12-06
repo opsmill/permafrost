@@ -6,7 +6,7 @@ only for the changed node and its parents. Every other node is shared.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Literal, overload
 
 from pydantic import BaseModel
@@ -14,7 +14,17 @@ from pydantic import BaseModel
 from .codec import Scalar
 from .errors import PathError
 from .nodes import FrozenDict, FrozenList, FrozenModel, FrozenTuple
-from .types import _ModelInfo, freeze, make_dict, make_list, make_model, make_tuple, model_info_of, model_values
+from .types import (
+    _ModelInfo,
+    freeze,
+    make_dict,
+    make_list,
+    make_model,
+    make_tuple,
+    model_fields_mask,
+    model_info_of,
+    model_values,
+)
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -57,19 +67,32 @@ def _child(node: object, step: Step) -> object:
     raise PathError(f"cannot follow step {step!r} into a value of type {type(node).__qualname__}")
 
 
+def _with_fields(info: _ModelInfo, node: object, indexes: Iterable[int]) -> int | None:
+    """Return the explicitly set fields of the model ``node`` plus the fields at ``indexes``, as a bit mask.
+
+    Return ``None`` for a dataclass, which does not record explicitly set fields.
+    """
+    mask = model_fields_mask(info, node)
+    if mask is None:
+        return None
+    for index in indexes:
+        mask |= 1 << index
+    return mask
+
+
 def _replace(node: object, step: Step, child: object) -> object:
     """Return ``node`` with ``child`` at ``step``. A dictionary gains the key if it is missing."""
     if isinstance(node, FrozenDict):
         if step in node and node[step] is child:
             return node
-        data: dict[object, object] = dict(node._data)
+        data: dict[object, object] = dict(node)
         data[freeze(step)] = child
         return make_dict(data)
     if isinstance(node, (FrozenList, FrozenTuple)):
         index = _index(node, step)
         if node[index] is child:
             return node
-        items: list[object] = list(node._data)
+        items: list[object] = list(node)
         items[index] = child
         return make_list(tuple(items)) if isinstance(node, FrozenList) else make_tuple(tuple(items))
     info = model_info_of(node)
@@ -78,7 +101,9 @@ def _replace(node: object, step: Step, child: object) -> object:
         values = model_values(info, node)
         if values[index] is child:
             return node
-        return make_model(info, values[:index] + (child,) + values[index + 1 :])
+        return make_model(
+            info, values[:index] + (child,) + values[index + 1 :], fields_set=_with_fields(info, node, (index,))
+        )
     raise PathError(f"cannot update step {step!r} in a value of type {type(node).__qualname__}")
 
 
@@ -130,7 +155,7 @@ def _delete(parent: object, step: Step) -> object:
         return make_dict({k: v for k, v in parent.items() if k != step})
     if isinstance(parent, (FrozenList, FrozenTuple)):
         index = _index(parent, step)
-        items: list[object] = list(parent._data)
+        items: list[object] = list(parent)
         del items[index]
         return make_list(tuple(items)) if isinstance(parent, FrozenList) else make_tuple(tuple(items))
     if model_info_of(parent) is not None:
@@ -189,7 +214,7 @@ def merge(value: object, partial: object, *, lists: ListMerge = "replace") -> ob
 def _merge(base: object, part: object, lists: ListMerge) -> object:
     """Return the frozen ``base`` with the unfrozen ``part`` merged into it, as described in ``merge``."""
     if isinstance(base, FrozenDict) and isinstance(part, Mapping):
-        data: dict[object, object] = dict(base._data)
+        data: dict[object, object] = dict(base)
         for k, v in part.items():
             fk = freeze(k)
             data[fk] = _merge(data[fk], v, lists) if fk in data else freeze(v)
@@ -199,8 +224,11 @@ def _merge(base: object, part: object, lists: ListMerge) -> object:
         fields: dict[object, object]
         if type(part) is type(base):
             fields = dict(zip(info.fields, model_values(info, part)))
+            # Merging a model sets only the fields that it set explicitly, as Pydantic's model_copy(update=...) does.
+            set_names = part.model_fields_set if isinstance(part, BaseModel) else fields
         elif isinstance(part, Mapping):
             fields = dict(part)
+            set_names = fields
         else:
             return freeze(part)
         values = list(model_values(info, base))
@@ -209,7 +237,8 @@ def _merge(base: object, part: object, lists: ListMerge) -> object:
                 raise PathError(f"{type(base).__qualname__} has no field {name!r}")
             index = info.fields.index(name)
             values[index] = _merge(values[index], v, lists)
-        return make_model(info, tuple(values))
+        indexes = [info.fields.index(name) for name in fields if name in set_names]
+        return make_model(info, tuple(values), fields_set=_with_fields(info, base, indexes))
     if isinstance(base, FrozenList) and lists == "append" and isinstance(part, (list, FrozenList)):
-        return make_list(base._data + tuple(freeze(v) for v in part))
+        return make_list(tuple(base) + tuple(freeze(v) for v in part))
     return freeze(part)
